@@ -44,13 +44,15 @@ end
 local function resolve(rec)
 	local k = C.key(rec.pane)
 	if resolving[k] then return end
-	local argv = C.resolverArgv(rec)
-	if not argv then return end
+	local runs = C.resolverRuns(rec)
+	if not runs then return end
 	resolving[k] = true
-	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 15000 }, function(result, _fresh)
+	local function done(result, _fresh)
 		resolving[k] = nil
 		if result.status ~= 0 then
-			tern.log.debug("agent-resume: resolver", rec.agent, result.status, result.stderr)
+			-- 2: the PowerShell lookup failed; anything else is a shell that couldn't run it.
+			local log = if result.status == 2 then tern.log.warn else tern.log.debug
+			log("agent-resume: resolver", rec.agent, result.status, result.stderr)
 			return
 		end
 		local found = {}
@@ -80,11 +82,16 @@ local function resolve(rec)
 		if pick then cur.id, cur.path = pick.id, pick.path end
 		C.save(recs)
 		refreshStatus()
-	end)
-	if not ok then
-		resolving[k] = nil
-		tern.log.warn("agent-resume: could not start the session lookup", err)
 	end
+	-- Try each way in turn: on Windows pwsh first, Windows PowerShell when pwsh isn't installed.
+	local err = nil
+	for _, run in ipairs(runs) do
+		local ok, e = pcall(tern.process.run, run.argv, { timeout_ms = 15000, env = run.env }, done)
+		if ok then return end
+		err = e
+	end
+	resolving[k] = nil
+	tern.log.warn("agent-resume: could not start the session lookup", err)
 end
 
 local function resolveAll(cx)
@@ -116,17 +123,46 @@ local function sessionName(cx): string?
 	return if ok and s then s.name else nil
 end
 
+-- The session holding a pane, which needn't be the one the window shows.
+local function paneSession(cx, pane: number): string?
+	local tab = cx.session:tab_of(pane)
+	if tab then
+		local ok, list = pcall(function() return cx.session:sessions() end)
+		for _, s in ipairs(if ok and list then list else {}) do
+			if table.find(s.tabs, tab) then return s.name end
+		end
+	end
+	return sessionName(cx)
+end
+
+-- "local" or the host name for the machine a pane runs on, which needn't be
+-- the one the window shows.
+local function paneHost(cx, pane: number): string
+	local ok, hosts = pcall(function() return cx.hosts:list() end)
+	for _, h in ipairs(if ok and hosts then hosts else {}) do
+		if table.find(h.panes or {}, pane) then
+			return if h.kind == "local" then "local" else h.name
+		end
+	end
+	local cur = cx.hosts:current()
+	return if cur.kind == "local" then "local" else cur.name
+end
+
 local function track(cx, pane: number, line: string, startedAt: number?)
-	local parsed = C.parse(line)
-	if not parsed then return end
+	-- A cheap check before any window lookups: every command in every pane comes here.
+	if not C.maybeAgent(line) then return end
 	local info = cx.session:pane(pane)
 	local cwd = info and info.cwd or ""
 	if cwd == "" then return end
-	local host = cx.hosts:current()
+	local host = paneHost(cx, pane)
+	-- The host half names the pane's shell; info.program is the agent itself by now.
+	local shell = (host == "local" and C.paneShells()[C.key(pane)]) or C.shellFor(cwd, host)
+	local parsed = C.parse(line, shell)
+	if not parsed then return end
 	C.update(pane, function(old)
 		local same = old and old.line == line and old.state == "running"
 		return {
-			pane = pane, agent = parsed.agent, line = line, cwd = cwd, env = parsed.env,
+			pane = pane, agent = parsed.agent, line = line, cwd = cwd, env = parsed.env, shell = shell,
 			id = (same and old.id) or parsed.id,
 			path = if same then old.path else nil,
 			started = if same then old.started else (startedAt or os.time()),
@@ -134,9 +170,9 @@ local function track(cx, pane: number, line: string, startedAt: number?)
 			resumed = if same then old.resumed else nil,
 			state = "running",
 			window = cx:window_key(),
-			host = if host.kind == "local" then "local" else host.name,
+			host = host,
 			tab = tabName(cx, pane),
-			session = sessionName(cx),
+			session = paneSession(cx, pane),
 		}
 	end)
 	refreshStatus()
@@ -150,7 +186,7 @@ end
 local function adopt(cx)
 	local recs = C.load()
 	for _, p in ipairs(cx.session:panes()) do
-		if p.kind == "terminal" and p.running and not recs[C.key(p.pane)] and C.parse(p.running.line) then
+		if p.kind == "terminal" and p.running and not recs[C.key(p.pane)] and C.maybeAgent(p.running.line) then
 			track(cx, p.pane, p.running.line, os.time() - math.floor((p.running.ms or 0) / 1000))
 		end
 	end
@@ -425,8 +461,23 @@ tern.on("window_start", function(cx)
 	end)
 end)
 
+-- The host half may note a pane's shell after track() made its record.
+local function syncShells()
+	local shells = C.paneShells()
+	local recs, changed = C.load(), false
+	for k, rec in pairs(recs) do
+		local shell = shells[k]
+		if shell and rec.host == "local" and rec.state == "running" and rec.shell ~= shell then
+			rec.shell = shell
+			changed = true
+		end
+	end
+	if changed then C.save(recs) end
+end
+
 local function tick(cx)
 	if cx then
+		pcall(syncShells)
 		pcall(adopt, cx)
 		pcall(resolveAll, cx)
 	end

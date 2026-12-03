@@ -24,6 +24,9 @@ M.CONFIG = {
 }
 
 M.KV = "agents"
+-- The shell each local agent pane was launched with, as the host half saw it:
+-- { [paneKey] = Shell }. The window only sees the foreground program (the agent).
+M.SHELLS_KV = "shells"
 
 local function set(list)
 	local s = {}
@@ -40,10 +43,39 @@ end
 --   session_sub a subcommand that resumes, whose next word is the id (codex resume ID)
 --   positional "drop" (a prompt) or "keep" (a project directory)
 --   resolver   true when the resolver script can find its session id on disk
---   resume(prefix, flags, id, path) -> command line
+--   resume(prefix, flags, id, path, quote) -> command line; quote(s) quotes for the pane's shell
 local AGENTS = {}
 
-local function q(s: string): string
+-- The shell a record's pane runs: "pwsh" for PowerShell 7 or Windows PowerShell
+-- on this Windows machine, else "posix" (WSL, Git Bash, macOS, Linux and remote
+-- hosts). The pane's program decides when Tern reports it; without it, a local
+-- Windows folder outside WSL is taken for PowerShell.
+export type Shell = "posix" | "pwsh"
+
+local function isWsl(cwd: string): boolean
+	return cwd:match("^\\\\wsl%.localhost\\") ~= nil or cwd:match("^\\\\wsl%$\\") ~= nil
+end
+
+function M.shellFor(cwd: string?, host: string?, program: string?): Shell
+	if tern.runtime.os ~= "windows" or (host ~= nil and host ~= "local") then return "posix" end
+	if program and program ~= "" then
+		local name = (program:match("[^/\\]+$") or program):lower():gsub("%.exe$", "")
+		return if name == "pwsh" or name == "powershell" then "pwsh" else "posix"
+	end
+	if cwd and isWsl(cwd) then return "posix" end
+	return "pwsh"
+end
+
+-- PowerShell also takes these for a single quote: ‘ ’ ‚ ‛
+local PWSH_QUOTES = { "'", "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}" }
+
+local function q(s: string, shell: Shell?): string
+	if shell == "pwsh" then
+		-- No @ unquoted: PowerShell splats `@name`.
+		if s:match("^[%w%-%._/:%+=,\\]+$") then return s end
+		for _, c in ipairs(PWSH_QUOTES) do s = s:gsub(c, c .. c) end
+		return "'" .. s .. "'"
+	end
 	if s:match("^[%w%-%._/:@%+=,]+$") then return s end
 	return "'" .. s:gsub("'", "'\\''") .. "'"
 end
@@ -66,8 +98,8 @@ AGENTS.claude = {
 		"plugins", "setup-token", "migrate-installer", "agents", "auth", "login", "logout" }),
 	positional = "drop",
 	resolver = true,
-	resume = function(prefix, flags, id, _path)
-		return prefix .. flags .. (if id then " --resume " .. q(id) else " --continue")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. (if id then " --resume " .. quote(id) else " --continue")
 	end,
 }
 
@@ -83,8 +115,8 @@ AGENTS.codex = {
 	session_sub = "resume",
 	positional = "drop",
 	resolver = true,
-	resume = function(prefix, flags, id, _path)
-		return prefix .. " resume" .. flags .. (if id then " " .. q(id) else " --last")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. " resume" .. flags .. (if id then " " .. quote(id) else " --last")
 	end,
 }
 
@@ -101,9 +133,9 @@ AGENTS.pi = {
 	subcommands = set({ "update", "install", "remove", "uninstall", "list", "config" }),
 	positional = "drop",
 	resolver = true,
-	resume = function(prefix, flags, id, path)
+	resume = function(prefix, flags, id, path, quote)
 		local ref = path or id
-		return prefix .. flags .. (if ref then " --session " .. q(ref) else " --continue")
+		return prefix .. flags .. (if ref then " --session " .. quote(ref) else " --continue")
 	end,
 }
 
@@ -117,8 +149,8 @@ AGENTS.omp = {
 	subcommands = set({ "update", "install", "remove", "plugin", "config" }),
 	positional = "drop",
 	resolver = false,
-	resume = function(prefix, flags, id, _path)
-		return prefix .. flags .. (if id then " --resume=" .. q(id) else " --continue")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. (if id then " --resume=" .. quote(id) else " --continue")
 	end,
 }
 
@@ -132,8 +164,8 @@ AGENTS.opencode = {
 		"github", "export", "import", "stats", "acp", "debug", "uninstall", "session", "attach" }),
 	positional = "keep", -- `opencode [project]`
 	resolver = false,
-	resume = function(prefix, flags, id, _path)
-		return prefix .. flags .. (if id then " --session " .. q(id) else " --continue")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. (if id then " --session " .. quote(id) else " --continue")
 	end,
 }
 
@@ -146,8 +178,8 @@ AGENTS.copilot = {
 	subcommands = set({ "help", "login", "logout", "update" }),
 	positional = "drop",
 	resolver = false,
-	resume = function(prefix, flags, id, _path)
-		return prefix .. flags .. (if id then " --resume=" .. q(id) else " --continue")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. (if id then " --resume=" .. quote(id) else " --continue")
 	end,
 }
 
@@ -159,8 +191,8 @@ AGENTS.gemini = {
 	subcommands = set({ "mcp", "extensions", "update" }),
 	positional = "drop",
 	resolver = false,
-	resume = function(prefix, flags, id, _path)
-		return prefix .. flags .. " --resume " .. q(id or "latest")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. " --resume " .. quote(id or "latest")
 	end,
 }
 
@@ -168,7 +200,10 @@ M.AGENTS = AGENTS
 
 -- Splits a shell line into words, keeping each word's raw text. Returns nil for
 -- anything beyond one simple command (pipes, lists, redirections, substitutions).
-local function tokenize(line: string)
+-- In pwsh a backslash is an ordinary character, a quote is escaped by doubling
+-- it, and the backtick escape is not followed (the line is left untracked).
+local function tokenize(line: string, shell: Shell?)
+	local pwsh = shell == "pwsh"
 	local toks = {}
 	local i, n = 1, #line
 	while true do
@@ -182,7 +217,27 @@ local function tokenize(line: string)
 			elseif c == "'" then
 				local j = line:find("'", i + 1, true)
 				if not j then return nil end
-				table.insert(parts, line:sub(i + 1, j - 1))
+				local inner = line:sub(i + 1, j - 1)
+				while pwsh and line:sub(j + 1, j + 1) == "'" do
+					local k = line:find("'", j + 2, true)
+					if not k then return nil end
+					inner ..= "'" .. line:sub(j + 2, k - 1)
+					j = k
+				end
+				table.insert(parts, inner)
+				i = j + 1
+			elseif c == '"' and pwsh then
+				local j, inner = i + 1, ""
+				while true do
+					local k = line:find('"', j, true)
+					if not k then return nil end
+					inner ..= line:sub(j, k - 1)
+					if line:sub(k + 1, k + 1) ~= '"' then j = k; break end
+					inner ..= '"'
+					j = k + 2
+				end
+				if inner:find("`", 1, true) or inner:find("$(", 1, true) then return nil end
+				table.insert(parts, inner)
 				i = j + 1
 			elseif c == '"' then
 				local j = i + 1
@@ -194,7 +249,7 @@ local function tokenize(line: string)
 				local inner = line:sub(i + 1, j - 1):gsub('\\(["\\$`])', "%1")
 				table.insert(parts, inner)
 				i = j + 1
-			elseif c == "\\" then
+			elseif c == "\\" and not pwsh then
 				table.insert(parts, line:sub(i + 1, i + 1))
 				i += 2
 			elseif c:match("[;&|<>()`]") or line:sub(i, i + 1) == "$(" then
@@ -211,7 +266,7 @@ end
 M.tokenize = tokenize
 
 local function agentOf(word: string): string?
-	local name = (word:match("[^/\\]+$") or word):lower():gsub("%.exe$", ""):gsub("%.cmd$", "")
+	local name = (word:match("[^/\\]+$") or word):lower():gsub("%.exe$", ""):gsub("%.cmd$", ""):gsub("%.ps1$", "")
 	name = M.CONFIG.aliases[name] or name
 	if AGENTS[name] then return name end
 	return nil
@@ -226,11 +281,22 @@ export type Parsed = {
 }
 
 -- What an agent command line runs, or nil when it isn't an interactive agent session.
-function M.parse(line: string): Parsed?
-	local toks = tokenize(line)
-	if not toks or #toks == 0 then return nil end
+-- shell is how the line is read (default "posix"); see M.shellFor.
+function M.parse(line: string, shell: Shell?): Parsed?
+	local pwsh = shell == "pwsh"
 	local i, env, prefix = 1, {}, {}
-	while toks[i] do
+	if pwsh then
+		-- `& 'C:\path\claude.exe' …`: the call operator stays in front of the program.
+		local rest = line:match("^%s*&%s+(.*)$")
+		if rest then
+			line = rest
+			table.insert(prefix, "&")
+		end
+	end
+	local toks = tokenize(line, shell)
+	if not toks or #toks == 0 then return nil end
+	-- pwsh has no inline `VAR=value cmd` or exec/env prefixes.
+	while toks[i] and not pwsh do
 		local name, val = toks[i].v:match("^([%a_][%w_]*)=(.*)$")
 		if name then
 			env[name] = val
@@ -304,10 +370,11 @@ end
 
 -- The command that brings a record's agent back into its session.
 function M.resumeLine(rec): string?
-	local p = M.parse(rec.line)
+	local shell = rec.shell or M.shellFor(rec.cwd, rec.host)
+	local p = M.parse(rec.line, shell)
 	if not p then return nil end
 	local def = AGENTS[p.agent]
-	return def.resume(p.prefix, p.flags, rec.id or p.id, rec.path)
+	return def.resume(p.prefix, p.flags, rec.id or p.id, rec.path, function(s) return q(s, shell) end)
 end
 
 function M.key(pane: number): string
@@ -335,6 +402,25 @@ function M.update(pane: number, fn: (any) -> any)
 		recs[k] = after
 		M.save(recs)
 	end
+end
+
+function M.paneShells(): { [string]: Shell }
+	local ok, v = pcall(tern.kv.get, M.SHELLS_KV)
+	if ok and type(v) == "table" then return v end
+	return {}
+end
+
+function M.setPaneShell(pane: number, shell: Shell?)
+	local map = M.paneShells()
+	local k = M.key(pane)
+	if map[k] == shell then return end
+	map[k] = shell
+	pcall(tern.kv.set, M.SHELLS_KV, map)
+end
+
+-- Whether a line could be an agent session in either shell.
+function M.maybeAgent(line: string): boolean
+	return M.parse(line, "posix") ~= nil or M.parse(line, "pwsh") ~= nil
 end
 
 -- The agent's command ended in the pane: a clean quit forgets it, anything
@@ -416,10 +502,100 @@ function M.wslPath(cwd: string): (string?, string?)
 	return distro, rest
 end
 
--- argv that runs the resolver where the record's agent runs, or nil when it can't.
-function M.resolverArgv(rec): { string }?
+-- The same lookup for agents in native Windows shells, run by pwsh (or Windows
+-- PowerShell when pwsh isn't installed). Arguments come in AR_AGENT, AR_CWD and
+-- AR_SINCE (Unix seconds), so nothing passes through command-line quoting.
+-- Keep it ASCII and PowerShell 5.1 compatible: it is sent with -EncodedCommand.
+M.RESOLVER_PS = [==[
+$ErrorActionPreference = 'SilentlyContinue'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$agent = $env:AR_AGENT
+$cwd = $env:AR_CWD
+$since = [DateTimeOffset]::FromUnixTimeSeconds([int64]$env:AR_SINCE).UtcDateTime
+function Get-AgentHome($var, $default) {
+  $v = [Environment]::GetEnvironmentVariable($var)
+  if (-not $v) { return (Join-Path $env:USERPROFILE $default) }
+  if ($v -eq '~' -or $v.StartsWith('~/') -or $v.StartsWith('~\')) { $v = $env:USERPROFILE + $v.Substring(1) }
+  return $v
+}
+function Get-Newest($dir, $filter, [switch]$Recurse) {
+  if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return @() }
+  @(Get-ChildItem -LiteralPath $dir -Filter $filter -File -Recurse:$Recurse |
+    Where-Object { $_.LastWriteTimeUtc -gt $since } |
+    Sort-Object LastWriteTimeUtc -Descending)
+}
+function Read-Head($path) {
+  $fs = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+  try {
+    $buf = New-Object byte[] 8192
+    $n = $fs.Read($buf, 0, $buf.Length)
+    return [Text.Encoding]::UTF8.GetString($buf, 0, $n)
+  } finally { $fs.Close() }
+}
+function Get-Folder($p) {
+  try { return [IO.Path]::GetFullPath($p).TrimEnd('\', '/') } catch { return $p }
+}
+$out = New-Object System.Collections.Generic.List[string]
+try {
+  if ($agent -eq 'claude') {
+    $dir = Join-Path (Get-AgentHome 'CLAUDE_CONFIG_DIR' '.claude') ('projects\' + ($cwd -replace '[^A-Za-z0-9]', '-'))
+    foreach ($f in (Get-Newest $dir '*.jsonl')) { $out.Add($f.BaseName + "`t" + $f.FullName) }
+  } elseif ($agent -eq 'codex') {
+    $root = Join-Path (Get-AgentHome 'CODEX_HOME' '.codex') 'sessions'
+    $want = Get-Folder $cwd
+    foreach ($f in (Get-Newest $root 'rollout-*.jsonl' -Recurse)) {
+      try { $head = Read-Head $f.FullName } catch { continue }
+      $m = [regex]::Match($head, '"cwd":("(?:[^"\\]|\\.)*")')
+      if ($m.Success -and ((Get-Folder ($m.Groups[1].Value | ConvertFrom-Json)) -eq $want) -and $f.BaseName.Length -ge 36) {
+        $out.Add($f.BaseName.Substring($f.BaseName.Length - 36) + "`t" + $f.FullName)
+      }
+    }
+  } elseif ($agent -eq 'pi') {
+    $name = '--' + (($cwd -replace '^[\\/]', '') -replace '[\\/:]', '-') + '--'
+    $dir = Join-Path (Get-AgentHome 'PI_CODING_AGENT_DIR' '.pi\agent') ('sessions\' + $name)
+    foreach ($f in (Get-Newest $dir '*.jsonl')) {
+      $b = $f.BaseName
+      $i = $b.IndexOf('_')
+      if ($i -ge 0) { $b = $b.Substring($i + 1) }
+      $out.Add($b + "`t" + $f.FullName)
+    }
+  }
+} catch {
+  [Console]::Error.WriteLine($_)
+  exit 2
+}
+[Console]::Out.Write(($out -join "`n"))
+]==]
+
+local encodedPs: string? = nil
+local function encodedResolver(): string
+	if not encodedPs then
+		-- -EncodedCommand takes base64 of UTF-16LE; the script is ASCII.
+		encodedPs = tern.base64.encode((M.RESOLVER_PS:gsub(".", "%0\0")))
+	end
+	return encodedPs :: string
+end
+
+export type ResolverRun = { argv: { string }, env: { [string]: string }? }
+
+-- The ways to run the resolver where the record's agent runs, in order of
+-- preference (the next is tried when one can't start), or nil when it can't.
+function M.resolverRuns(rec): { ResolverRun }?
 	local def = AGENTS[rec.agent]
 	if not def or not def.resolver or rec.host ~= "local" then return nil end
+	-- Session files don't depend on the shell: any local Windows folder outside WSL
+	-- (a Git Bash pane too) is looked up with PowerShell.
+	if tern.runtime.os == "windows" and not isWsl(rec.cwd) then
+		local env = { AR_AGENT = rec.agent, AR_CWD = rec.cwd, AR_SINCE = string.format("%.0f", rec.started - 5) }
+		for k, v in pairs(rec.env or {}) do env[k] = v end
+		local runs = {}
+		for _, exe in ipairs({ "pwsh.exe", "powershell.exe" }) do
+			table.insert(runs, { env = env,
+				argv = { exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedResolver() } })
+		end
+		return runs
+	end
 	local stamp = os.date("!%Y%m%d%H%M.%S", rec.started - 5)
 	local env = {}
 	for k, v in pairs(rec.env or {}) do table.insert(env, k .. "=" .. v) end
@@ -427,8 +603,6 @@ function M.resolverArgv(rec): { string }?
 	local distro, path = M.wslPath(rec.cwd)
 	if distro then
 		argv = { "wsl.exe", "-d", distro, "--exec", "env" }
-	elseif tern.runtime.os == "windows" then
-		return nil -- an agent in native Windows shells: no resolver there
 	else
 		argv = { "env" }
 		path = rec.cwd
@@ -437,7 +611,7 @@ function M.resolverArgv(rec): { string }?
 	for _, a in ipairs({ "/bin/sh", "-c", M.RESOLVER, "sh", rec.agent, path :: string, stamp }) do
 		table.insert(argv, a)
 	end
-	return argv
+	return { { argv = argv } }
 end
 
 return M
