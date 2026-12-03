@@ -50,7 +50,9 @@ local function resolve(rec)
 	local function done(result, _fresh)
 		resolving[k] = nil
 		if result.status ~= 0 then
-			tern.log.debug("agent-resume: resolver", rec.agent, result.status, result.stderr)
+			-- 2: the PowerShell lookup failed; anything else is a shell that couldn't run it.
+			local log = if result.status == 2 then tern.log.warn else tern.log.debug
+			log("agent-resume: resolver", rec.agent, result.status, result.stderr)
 			return
 		end
 		local found = {}
@@ -146,17 +148,25 @@ local function paneHost(cx, pane: number): string
 	return if cur.kind == "local" then "local" else cur.name
 end
 
+-- Whether a line could be an agent session in either shell: a cheap check before
+-- any window lookups, since every command in every pane comes through here.
+local function maybeAgent(line: string): boolean
+	return C.parse(line, "posix") ~= nil or C.parse(line, "pwsh") ~= nil
+end
+
 local function track(cx, pane: number, line: string, startedAt: number?)
+	if not maybeAgent(line) then return end
 	local info = cx.session:pane(pane)
 	local cwd = info and info.cwd or ""
 	if cwd == "" then return end
 	local host = paneHost(cx, pane)
-	local parsed = C.parse(line, C.shellFor(cwd, host))
+	local shell = C.shellFor(cwd, host, info and info.program)
+	local parsed = C.parse(line, shell)
 	if not parsed then return end
 	C.update(pane, function(old)
 		local same = old and old.line == line and old.state == "running"
 		return {
-			pane = pane, agent = parsed.agent, line = line, cwd = cwd, env = parsed.env,
+			pane = pane, agent = parsed.agent, line = line, cwd = cwd, env = parsed.env, shell = shell,
 			id = (same and old.id) or parsed.id,
 			path = if same then old.path else nil,
 			started = if same then old.started else (startedAt or os.time()),
@@ -180,7 +190,7 @@ end
 local function adopt(cx)
 	local recs = C.load()
 	for _, p in ipairs(cx.session:panes()) do
-		if p.kind == "terminal" and p.running and not recs[C.key(p.pane)] and C.parse(p.running.line, C.shellFor(p.cwd)) then
+		if p.kind == "terminal" and p.running and not recs[C.key(p.pane)] and maybeAgent(p.running.line) then
 			track(cx, p.pane, p.running.line, os.time() - math.floor((p.running.ms or 0) / 1000))
 		end
 	end

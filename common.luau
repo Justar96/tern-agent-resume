@@ -43,27 +43,37 @@ end
 --   resume(prefix, flags, id, path, quote) -> command line; quote(s) quotes for the pane's shell
 local AGENTS = {}
 
--- The shell a record's pane runs: "pwsh" for a native Windows shell on this
--- machine (PowerShell 7 or Windows PowerShell), else "posix" (WSL, macOS,
--- Linux and remote hosts).
+-- The shell a record's pane runs: "pwsh" for PowerShell 7 or Windows PowerShell
+-- on this Windows machine, else "posix" (WSL, Git Bash, macOS, Linux and remote
+-- hosts). The pane's program decides when Tern reports it; without it, a local
+-- Windows folder outside WSL is taken for PowerShell.
 export type Shell = "posix" | "pwsh"
 
 local function isWsl(cwd: string): boolean
 	return cwd:match("^\\\\wsl%.localhost\\") ~= nil or cwd:match("^\\\\wsl%$\\") ~= nil
 end
 
-function M.shellFor(cwd: string?, host: string?): Shell
+function M.shellFor(cwd: string?, host: string?, program: string?): Shell
 	if tern.runtime.os ~= "windows" or (host ~= nil and host ~= "local") then return "posix" end
+	if program and program ~= "" then
+		local name = (program:match("[^/\\]+$") or program):lower():gsub("%.exe$", "")
+		return if name == "pwsh" or name == "powershell" then "pwsh" else "posix"
+	end
 	if cwd and isWsl(cwd) then return "posix" end
 	return "pwsh"
 end
 
+-- PowerShell also takes these for a single quote: ‘ ’ ‚ ‛
+local PWSH_QUOTES = { "'", "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}" }
+
 local function q(s: string, shell: Shell?): string
-	if s:match("^[%w%-%._/:@%+=,]+$") then return s end
 	if shell == "pwsh" then
-		if s:match("^[%w%-%._/:@%+=,\\]+$") then return s end
-		return "'" .. s:gsub("'", "''") .. "'"
+		-- No @ unquoted: PowerShell splats `@name`.
+		if s:match("^[%w%-%._/:%+=,\\]+$") then return s end
+		for _, c in ipairs(PWSH_QUOTES) do s = s:gsub(c, c .. c) end
+		return "'" .. s .. "'"
 	end
+	if s:match("^[%w%-%._/:@%+=,]+$") then return s end
 	return "'" .. s:gsub("'", "'\\''") .. "'"
 end
 M.quote = q
@@ -85,8 +95,8 @@ AGENTS.claude = {
 		"plugins", "setup-token", "migrate-installer", "agents", "auth", "login", "logout" }),
 	positional = "drop",
 	resolver = true,
-	resume = function(prefix, flags, id, _path, qq)
-		return prefix .. flags .. (if id then " --resume " .. qq(id) else " --continue")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. (if id then " --resume " .. quote(id) else " --continue")
 	end,
 }
 
@@ -102,8 +112,8 @@ AGENTS.codex = {
 	session_sub = "resume",
 	positional = "drop",
 	resolver = true,
-	resume = function(prefix, flags, id, _path, qq)
-		return prefix .. " resume" .. flags .. (if id then " " .. qq(id) else " --last")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. " resume" .. flags .. (if id then " " .. quote(id) else " --last")
 	end,
 }
 
@@ -120,9 +130,9 @@ AGENTS.pi = {
 	subcommands = set({ "update", "install", "remove", "uninstall", "list", "config" }),
 	positional = "drop",
 	resolver = true,
-	resume = function(prefix, flags, id, path, qq)
+	resume = function(prefix, flags, id, path, quote)
 		local ref = path or id
-		return prefix .. flags .. (if ref then " --session " .. qq(ref) else " --continue")
+		return prefix .. flags .. (if ref then " --session " .. quote(ref) else " --continue")
 	end,
 }
 
@@ -136,8 +146,8 @@ AGENTS.omp = {
 	subcommands = set({ "update", "install", "remove", "plugin", "config" }),
 	positional = "drop",
 	resolver = false,
-	resume = function(prefix, flags, id, _path, qq)
-		return prefix .. flags .. (if id then " --resume=" .. qq(id) else " --continue")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. (if id then " --resume=" .. quote(id) else " --continue")
 	end,
 }
 
@@ -151,8 +161,8 @@ AGENTS.opencode = {
 		"github", "export", "import", "stats", "acp", "debug", "uninstall", "session", "attach" }),
 	positional = "keep", -- `opencode [project]`
 	resolver = false,
-	resume = function(prefix, flags, id, _path, qq)
-		return prefix .. flags .. (if id then " --session " .. qq(id) else " --continue")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. (if id then " --session " .. quote(id) else " --continue")
 	end,
 }
 
@@ -165,8 +175,8 @@ AGENTS.copilot = {
 	subcommands = set({ "help", "login", "logout", "update" }),
 	positional = "drop",
 	resolver = false,
-	resume = function(prefix, flags, id, _path, qq)
-		return prefix .. flags .. (if id then " --resume=" .. qq(id) else " --continue")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. (if id then " --resume=" .. quote(id) else " --continue")
 	end,
 }
 
@@ -178,8 +188,8 @@ AGENTS.gemini = {
 	subcommands = set({ "mcp", "extensions", "update" }),
 	positional = "drop",
 	resolver = false,
-	resume = function(prefix, flags, id, _path, qq)
-		return prefix .. flags .. " --resume " .. qq(id or "latest")
+	resume = function(prefix, flags, id, _path, quote)
+		return prefix .. flags .. " --resume " .. quote(id or "latest")
 	end,
 }
 
@@ -357,7 +367,7 @@ end
 
 -- The command that brings a record's agent back into its session.
 function M.resumeLine(rec): string?
-	local shell = M.shellFor(rec.cwd, rec.host)
+	local shell = rec.shell or M.shellFor(rec.cwd, rec.host)
 	local p = M.parse(rec.line, shell)
 	if not p then return nil end
 	local def = AGENTS[p.agent]
@@ -501,27 +511,37 @@ function Read-Head($path) {
     return [Text.Encoding]::UTF8.GetString($buf, 0, $n)
   } finally { $fs.Close() }
 }
+function Get-Folder($p) {
+  try { return [IO.Path]::GetFullPath($p).TrimEnd('\', '/') } catch { return $p }
+}
 $out = New-Object System.Collections.Generic.List[string]
-if ($agent -eq 'claude') {
-  $dir = Join-Path (Get-AgentHome 'CLAUDE_CONFIG_DIR' '.claude') ('projects\' + ($cwd -replace '[^A-Za-z0-9]', '-'))
-  foreach ($f in (Get-Newest $dir '*.jsonl')) { $out.Add($f.BaseName + "`t" + $f.FullName) }
-} elseif ($agent -eq 'codex') {
-  $root = Join-Path (Get-AgentHome 'CODEX_HOME' '.codex') 'sessions'
-  foreach ($f in (Get-Newest $root 'rollout-*.jsonl' -Recurse)) {
-    $m = [regex]::Match((Read-Head $f.FullName), '"cwd":("(?:[^"\\]|\\.)*")')
-    if ($m.Success -and (($m.Groups[1].Value | ConvertFrom-Json) -eq $cwd) -and $f.BaseName.Length -ge 36) {
-      $out.Add($f.BaseName.Substring($f.BaseName.Length - 36) + "`t" + $f.FullName)
+try {
+  if ($agent -eq 'claude') {
+    $dir = Join-Path (Get-AgentHome 'CLAUDE_CONFIG_DIR' '.claude') ('projects\' + ($cwd -replace '[^A-Za-z0-9]', '-'))
+    foreach ($f in (Get-Newest $dir '*.jsonl')) { $out.Add($f.BaseName + "`t" + $f.FullName) }
+  } elseif ($agent -eq 'codex') {
+    $root = Join-Path (Get-AgentHome 'CODEX_HOME' '.codex') 'sessions'
+    $want = Get-Folder $cwd
+    foreach ($f in (Get-Newest $root 'rollout-*.jsonl' -Recurse)) {
+      try { $head = Read-Head $f.FullName } catch { continue }
+      $m = [regex]::Match($head, '"cwd":("(?:[^"\\]|\\.)*")')
+      if ($m.Success -and ((Get-Folder ($m.Groups[1].Value | ConvertFrom-Json)) -eq $want) -and $f.BaseName.Length -ge 36) {
+        $out.Add($f.BaseName.Substring($f.BaseName.Length - 36) + "`t" + $f.FullName)
+      }
+    }
+  } elseif ($agent -eq 'pi') {
+    $name = '--' + (($cwd -replace '^[\\/]', '') -replace '[\\/:]', '-') + '--'
+    $dir = Join-Path (Get-AgentHome 'PI_CODING_AGENT_DIR' '.pi\agent') ('sessions\' + $name)
+    foreach ($f in (Get-Newest $dir '*.jsonl')) {
+      $b = $f.BaseName
+      $i = $b.IndexOf('_')
+      if ($i -ge 0) { $b = $b.Substring($i + 1) }
+      $out.Add($b + "`t" + $f.FullName)
     }
   }
-} elseif ($agent -eq 'pi') {
-  $name = '--' + (($cwd -replace '^[\\/]', '') -replace '[\\/:]', '-') + '--'
-  $dir = Join-Path (Get-AgentHome 'PI_CODING_AGENT_DIR' '.pi\agent') ('sessions\' + $name)
-  foreach ($f in (Get-Newest $dir '*.jsonl')) {
-    $b = $f.BaseName
-    $i = $b.IndexOf('_')
-    if ($i -ge 0) { $b = $b.Substring($i + 1) }
-    $out.Add($b + "`t" + $f.FullName)
-  }
+} catch {
+  [Console]::Error.WriteLine($_)
+  exit 2
 }
 [Console]::Out.Write(($out -join "`n"))
 ]==]
@@ -542,13 +562,15 @@ export type ResolverRun = { argv: { string }, env: { [string]: string }? }
 function M.resolverRuns(rec): { ResolverRun }?
 	local def = AGENTS[rec.agent]
 	if not def or not def.resolver or rec.host ~= "local" then return nil end
-	if M.shellFor(rec.cwd, rec.host) == "pwsh" then
+	-- Session files don't depend on the shell: any local Windows folder outside WSL
+	-- (a Git Bash pane too) is looked up with PowerShell.
+	if tern.runtime.os == "windows" and not isWsl(rec.cwd) then
 		local env = { AR_AGENT = rec.agent, AR_CWD = rec.cwd, AR_SINCE = string.format("%.0f", rec.started - 5) }
 		for k, v in pairs(rec.env or {}) do env[k] = v end
 		local runs = {}
 		for _, exe in ipairs({ "pwsh.exe", "powershell.exe" }) do
-			table.insert(runs, { env = env, argv = { exe, "-NoLogo", "-NoProfile", "-NonInteractive",
-				"-ExecutionPolicy", "Bypass", "-EncodedCommand", encodedResolver() } })
+			table.insert(runs, { env = env,
+				argv = { exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedResolver() } })
 		end
 		return runs
 	end

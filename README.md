@@ -28,8 +28,12 @@ tern plugin list        # should show: agent-resume … ready
    `\\wsl.localhost\…`. For agents in native Windows shells (PowerShell 7 or
    Windows PowerShell) it runs the same lookup in `pwsh.exe`, or in
    `powershell.exe` when pwsh isn't installed, under `%USERPROFILE%`
-   (`C:\cic` becomes `C--cic` for Claude and `--C--cic--` for pi). The status
-   line shows `↻ claude 45476fb4` on tracked panes.
+   (`C:\src\app` becomes `C--src-app` for Claude and `--C--src-app--` for pi).
+   A pane counts as PowerShell when its program is `pwsh` or `powershell`, or,
+   when Tern doesn't report the program, when its folder is local and outside
+   WSL. Other shells (Git Bash, for one) and remote hosts, Windows ones
+   included, keep the POSIX rules. The status line shows `↻ claude 45476fb4`
+   on tracked panes.
 3. **Forget a clean exit.** When the agent exits 0 or 130 (Ctrl-C) the record
    is dropped. Any other status keeps it as `exited` so you can resume it
    from the palette. It is never resumed by itself. Closing the pane drops the
@@ -84,6 +88,9 @@ These are at the top of `common.luau`:
 - In PowerShell it tracks one plain command (`claude …`, `& 'C:\…\claude.exe' …`).
   Lines with pipes, `;`, backtick escapes or `$(…)` aren't tracked, and
   `$env:X = …` set beforehand isn't carried into the resume command.
+- The PowerShell lookup runs as `pwsh -NoProfile -NonInteractive -EncodedCommand …`
+  about every 2 minutes per running agent. Endpoint security tools that flag
+  encoded PowerShell may report it; the script is `RESOLVER_PS` in `common.luau`.
 - Session ids come from the files on disk, not from hooks inside the agents.
   If two agents of the same CLI start in the same folder within a few
   seconds, they can swap ids. A `/resume` to another conversation inside a
