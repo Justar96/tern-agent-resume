@@ -44,10 +44,10 @@ end
 local function resolve(rec)
 	local k = C.key(rec.pane)
 	if resolving[k] then return end
-	local argv = C.resolverArgv(rec)
-	if not argv then return end
+	local runs = C.resolverRuns(rec)
+	if not runs then return end
 	resolving[k] = true
-	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 15000 }, function(result, _fresh)
+	local function done(result, _fresh)
 		resolving[k] = nil
 		if result.status ~= 0 then
 			tern.log.debug("agent-resume: resolver", rec.agent, result.status, result.stderr)
@@ -80,11 +80,16 @@ local function resolve(rec)
 		if pick then cur.id, cur.path = pick.id, pick.path end
 		C.save(recs)
 		refreshStatus()
-	end)
-	if not ok then
-		resolving[k] = nil
-		tern.log.warn("agent-resume: could not start the session lookup", err)
 	end
+	-- Try each way in turn: on Windows pwsh first, Windows PowerShell when pwsh isn't installed.
+	local err = nil
+	for _, run in ipairs(runs) do
+		local ok, e = pcall(tern.process.run, run.argv, { timeout_ms = 15000, env = run.env }, done)
+		if ok then return end
+		err = e
+	end
+	resolving[k] = nil
+	tern.log.warn("agent-resume: could not start the session lookup", err)
 end
 
 local function resolveAll(cx)
@@ -117,12 +122,12 @@ local function sessionName(cx): string?
 end
 
 local function track(cx, pane: number, line: string, startedAt: number?)
-	local parsed = C.parse(line)
-	if not parsed then return end
 	local info = cx.session:pane(pane)
 	local cwd = info and info.cwd or ""
 	if cwd == "" then return end
 	local host = cx.hosts:current()
+	local parsed = C.parse(line, C.shellFor(cwd, if host.kind == "local" then "local" else host.name))
+	if not parsed then return end
 	C.update(pane, function(old)
 		local same = old and old.line == line and old.state == "running"
 		return {
@@ -150,7 +155,7 @@ end
 local function adopt(cx)
 	local recs = C.load()
 	for _, p in ipairs(cx.session:panes()) do
-		if p.kind == "terminal" and p.running and not recs[C.key(p.pane)] and C.parse(p.running.line) then
+		if p.kind == "terminal" and p.running and not recs[C.key(p.pane)] and C.parse(p.running.line, C.shellFor(p.cwd)) then
 			track(cx, p.pane, p.running.line, os.time() - math.floor((p.running.ms or 0) / 1000))
 		end
 	end
