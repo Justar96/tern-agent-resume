@@ -121,12 +121,37 @@ local function sessionName(cx): string?
 	return if ok and s then s.name else nil
 end
 
+-- The session holding a pane, which needn't be the one the window shows.
+local function paneSession(cx, pane: number): string?
+	local tab = cx.session:tab_of(pane)
+	if tab then
+		local ok, list = pcall(function() return cx.session:sessions() end)
+		for _, s in ipairs(if ok and list then list else {}) do
+			if table.find(s.tabs, tab) then return s.name end
+		end
+	end
+	return sessionName(cx)
+end
+
+-- "local" or the host name for the machine a pane runs on, which needn't be
+-- the one the window shows.
+local function paneHost(cx, pane: number): string
+	local ok, hosts = pcall(function() return cx.hosts:list() end)
+	for _, h in ipairs(if ok and hosts then hosts else {}) do
+		if table.find(h.panes or {}, pane) then
+			return if h.kind == "local" then "local" else h.name
+		end
+	end
+	local cur = cx.hosts:current()
+	return if cur.kind == "local" then "local" else cur.name
+end
+
 local function track(cx, pane: number, line: string, startedAt: number?)
 	local info = cx.session:pane(pane)
 	local cwd = info and info.cwd or ""
 	if cwd == "" then return end
-	local host = cx.hosts:current()
-	local parsed = C.parse(line, C.shellFor(cwd, if host.kind == "local" then "local" else host.name))
+	local host = paneHost(cx, pane)
+	local parsed = C.parse(line, C.shellFor(cwd, host))
 	if not parsed then return end
 	C.update(pane, function(old)
 		local same = old and old.line == line and old.state == "running"
@@ -139,9 +164,9 @@ local function track(cx, pane: number, line: string, startedAt: number?)
 			resumed = if same then old.resumed else nil,
 			state = "running",
 			window = cx:window_key(),
-			host = if host.kind == "local" then "local" else host.name,
+			host = host,
 			tab = tabName(cx, pane),
-			session = sessionName(cx),
+			session = paneSession(cx, pane),
 		}
 	end)
 	refreshStatus()
