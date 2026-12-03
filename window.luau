@@ -425,10 +425,52 @@ tern.on("window_start", function(cx)
 	end)
 end)
 
+-- Panes each reachable host listed at the last tick: { [host] = { [paneKey] = true } }.
+local lastSeen: { [string]: { [string]: boolean } }? = nil
+
+-- A pane can go without pane_closed or pane_exited reaching the plugin (`tern close`
+-- from the CLI, for one), and its record then looks like a restart victim and comes
+-- back at the next window start. Forget a running record whose pane this window saw
+-- at the last tick and that is gone now, while another pane it saw on that host is
+-- still there. A restart replaces every pane at once, so it never matches.
+local function forgetClosed(cx)
+	local now = {}
+	for _, h in ipairs(cx.hosts:list()) do
+		if h.kind == "local" or h.state == "connected" then
+			local set = {}
+			for _, p in ipairs(h.panes or {}) do set[C.key(p)] = true end
+			now[if h.kind == "local" then "local" else h.name] = set
+		end
+	end
+	local before = lastSeen
+	lastSeen = now
+	if not before then return end
+	local recs, changed = C.load(), false
+	for k, rec in pairs(recs) do
+		local host = rec.host or "local"
+		local was, is = before[host], now[host]
+		if rec.state == "running" and was and is and was[k] and not is[k] then
+			local kept = false
+			for other in pairs(was) do
+				if is[other] then kept = true; break end
+			end
+			if kept then
+				recs[k] = nil
+				changed = true
+			end
+		end
+	end
+	if changed then
+		C.save(recs)
+		refreshStatus()
+	end
+end
+
 local function tick(cx)
 	if cx then
 		pcall(adopt, cx)
 		pcall(resolveAll, cx)
+		pcall(forgetClosed, cx)
 	end
 	tern.timer(TICK_MS, tick)
 end
