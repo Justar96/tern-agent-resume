@@ -24,6 +24,9 @@ M.CONFIG = {
 }
 
 M.KV = "agents"
+-- The shell each local agent pane was launched with, as the host half saw it:
+-- { [paneKey] = Shell }. The window only sees the foreground program (the agent).
+M.SHELLS_KV = "shells"
 
 local function set(list)
 	local s = {}
@@ -399,6 +402,25 @@ function M.update(pane: number, fn: (any) -> any)
 		recs[k] = after
 		M.save(recs)
 	end
+end
+
+function M.paneShells(): { [string]: Shell }
+	local ok, v = pcall(tern.kv.get, M.SHELLS_KV)
+	if ok and type(v) == "table" then return v end
+	return {}
+end
+
+function M.setPaneShell(pane: number, shell: Shell?)
+	local map = M.paneShells()
+	local k = M.key(pane)
+	if map[k] == shell then return end
+	map[k] = shell
+	pcall(tern.kv.set, M.SHELLS_KV, map)
+end
+
+-- Whether a line could be an agent session in either shell.
+function M.maybeAgent(line: string): boolean
+	return M.parse(line, "posix") ~= nil or M.parse(line, "pwsh") ~= nil
 end
 
 -- The agent's command ended in the pane: a clean quit forgets it, anything

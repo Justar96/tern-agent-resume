@@ -148,19 +148,15 @@ local function paneHost(cx, pane: number): string
 	return if cur.kind == "local" then "local" else cur.name
 end
 
--- Whether a line could be an agent session in either shell: a cheap check before
--- any window lookups, since every command in every pane comes through here.
-local function maybeAgent(line: string): boolean
-	return C.parse(line, "posix") ~= nil or C.parse(line, "pwsh") ~= nil
-end
-
 local function track(cx, pane: number, line: string, startedAt: number?)
-	if not maybeAgent(line) then return end
+	-- A cheap check before any window lookups: every command in every pane comes here.
+	if not C.maybeAgent(line) then return end
 	local info = cx.session:pane(pane)
 	local cwd = info and info.cwd or ""
 	if cwd == "" then return end
 	local host = paneHost(cx, pane)
-	local shell = C.shellFor(cwd, host, info and info.program)
+	-- The host half names the pane's shell; info.program is the agent itself by now.
+	local shell = (host == "local" and C.paneShells()[C.key(pane)]) or C.shellFor(cwd, host)
 	local parsed = C.parse(line, shell)
 	if not parsed then return end
 	C.update(pane, function(old)
@@ -190,7 +186,7 @@ end
 local function adopt(cx)
 	local recs = C.load()
 	for _, p in ipairs(cx.session:panes()) do
-		if p.kind == "terminal" and p.running and not recs[C.key(p.pane)] and maybeAgent(p.running.line) then
+		if p.kind == "terminal" and p.running and not recs[C.key(p.pane)] and C.maybeAgent(p.running.line) then
 			track(cx, p.pane, p.running.line, os.time() - math.floor((p.running.ms or 0) / 1000))
 		end
 	end
@@ -465,8 +461,23 @@ tern.on("window_start", function(cx)
 	end)
 end)
 
+-- The host half may note a pane's shell after track() made its record.
+local function syncShells()
+	local shells = C.paneShells()
+	local recs, changed = C.load(), false
+	for k, rec in pairs(recs) do
+		local shell = shells[k]
+		if shell and rec.host == "local" and rec.state == "running" and rec.shell ~= shell then
+			rec.shell = shell
+			changed = true
+		end
+	end
+	if changed then C.save(recs) end
+end
+
 local function tick(cx)
 	if cx then
+		pcall(syncShells)
 		pcall(adopt, cx)
 		pcall(resolveAll, cx)
 	end
