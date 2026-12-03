@@ -31,7 +31,9 @@ tern plugin list        # should show: agent-resume … ready
    is dropped. Any other status keeps it as `exited` so you can resume it
    from the palette. It is never resumed by itself. Closing the pane drops the
    record 10 s later, not at once, so a Tern that is going down with the
-   machine doesn't forget what was running.
+   machine doesn't forget what was running. A pane that goes without a close
+   event reaching the plugin (`tern close` from the CLI) is forgotten within a
+   minute, as long as other panes on its host are still there.
 4. **Resume.** When a window starts, the plugin waits 4 s and looks for
    records whose pane no longer exists on any host. For each one it reuses an
    untouched shell Tern restored in the same folder, or opens a new tab
