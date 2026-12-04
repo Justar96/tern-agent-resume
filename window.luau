@@ -105,7 +105,12 @@ local function tabName(cx, pane: number): string?
 	if not tab then return nil end
 	for _, t in ipairs(cx.session:tabs()) do
 		if t.id == tab then
-			return if t.name and t.name ~= "" then t.name else nil
+			-- A name this plugin gave a resumed tab ("claude · cic", which Tern can show
+			-- as "claude Â· cic") would hide the title the agent sets.
+			local name = t.name
+			local sep = name and name:match("^%S+ (%S+) ")
+			if not name or name == "" or sep == "·" or sep == "Â·" then return nil end
+			return name
 		end
 	end
 	return nil
@@ -176,6 +181,12 @@ local function interrupted(cx)
 	end
 	local now, changed, found = os.time(), false, {}
 	local grace = CONFIG.close_grace_ms / 1000 + 2
+	-- Conversations running in a live pane (Tern restarts a restored pane's agent
+	-- itself), and those already picked to come back.
+	local taken = {}
+	for k, rec in pairs(recs) do
+		if live[k] and rec.state == "running" and rec.id then taken[rec.agent .. ":" .. tostring(rec.id)] = true end
+	end
 	for k, rec in pairs(recs) do
 		if now - (rec.started or 0) > CONFIG.max_age_days * 86400 then
 			recs[k] = nil
@@ -200,7 +211,12 @@ local function interrupted(cx)
 			-- Closed a moment ago; the host half forgets it shortly.
 		elseif rec.state == "resuming" and rec.by ~= cx:window_key() and now - (rec.claimed or 0) < 60 then
 			-- Another window is bringing it back.
+		elseif rec.id and taken[rec.agent .. ":" .. tostring(rec.id)] then
+			-- Its conversation runs in another pane already.
+			recs[k] = nil
+			changed = true
 		else
+			if rec.id then taken[rec.agent .. ":" .. tostring(rec.id)] = true end
 			table.insert(found, { rec = rec, key = k, restart = rec.state ~= "exited" })
 		end
 	end
@@ -211,15 +227,66 @@ end
 
 -- Resuming -------------------------------------------------------------------
 
--- A shell Tern restored in the record's folder that nobody has used yet.
+-- Shells a resume command may be typed into.
+local SHELLS = { pwsh = true, powershell = true, bash = true, zsh = true, fish = true, sh = true,
+	dash = true, ksh = true, nu = true, cmd = true, wsl = true, wslhost = true }
+
+-- Whether the pane is a shell sitting at its prompt with nothing running.
+local function idleShell(info): boolean
+	if not info or info.kind ~= "terminal" or info.running or not info.at_prompt or info.exited then
+		return false
+	end
+	local prog = string.lower(info.program or "")
+	prog = (string.gsub(prog:match("[^/\\]+$") or prog, "%.exe$", ""))
+	return prog == "" or SHELLS[prog] == true
+end
+
+-- Whether an agent CLI is already running in the pane.
+local function runsAgent(info): boolean
+	if not info then return false end
+	if info.running and C.parse(info.running.line) then return true end
+	local prog = info.program and (string.gsub(string.lower(info.program), "%.exe$", ""))
+	return prog ~= nil and C.parse(prog) ~= nil
+end
+
+-- A shell Tern restored in the record's folder that nobody has used yet. A pane
+-- with a record of its own is skipped: Tern runs that pane's agent again itself.
 local function restoredShell(cx, rec, used): number?
+	local recs = C.load()
 	for _, p in ipairs(cx.session:panes()) do
-		if p.kind == "terminal" and p.at_prompt and not p.running and not p.last and not p.parked
-			and p.cwd == rec.cwd and not used[C.key(p.pane)] then
+		if idleShell(p) and not p.last and not p.parked and p.cwd == rec.cwd
+			and not used[C.key(p.pane)] and not recs[C.key(p.pane)] then
 			return p.pane
 		end
 	end
 	return nil
+end
+
+-- Types cmd once the pane's shell is at its prompt. A pane that turns out to run
+-- an agent (Tern starts a restored pane's agent at its first prompt) is left alone.
+local function typeWhenReady(pane: number, cmd: string, rec, delay: number, tries: number)
+	tern.timer(delay, function(fresh)
+		if not fresh then return end
+		local info = fresh.session:pane(pane)
+		if not info or runsAgent(info) then
+			tern.log.info("agent-resume: an agent already runs in the pane; not typing", pane)
+			return
+		end
+		if not idleShell(info) then
+			if tries < 20 then
+				typeWhenReady(pane, cmd, rec, 500, tries + 1)
+			else
+				C.update(pane, function(r)
+					if r then r.state = "exited" end
+					return r
+				end)
+				fresh:toast("error", "Could not resume " .. label(rec), "Its shell never came to a prompt")
+			end
+			return
+		end
+		local ok, err = pcall(function() fresh:run(pane, cmd .. "\r") end)
+		if not ok then fresh:toast("error", "Could not resume " .. label(rec), tostring(err)) end
+	end)
 end
 
 local function launch(cx, item, used): (boolean, string?)
@@ -239,8 +306,9 @@ local function launch(cx, item, used): (boolean, string?)
 		end)
 		if not ok or not res then return false, tostring(res) end
 		pane, delay = res, CONFIG.type_delay_ms
-		local tab = cx.session:tab_of(pane)
-		if tab then pcall(function() cx.layout:name_tab(tab, rec.tab or label(rec)) end) end
+		-- Only a name the person gave the tab comes back; otherwise the agent titles it.
+		local tab = rec.tab and cx.session:tab_of(pane)
+		if tab then pcall(function() cx.layout:name_tab(tab, rec.tab) end) end
 	end
 	used[C.key(pane)] = true
 
@@ -256,11 +324,7 @@ local function launch(cx, item, used): (boolean, string?)
 	recs[C.key(pane)] = moved
 	C.save(recs)
 
-	tern.timer(delay, function(fresh)
-		if not fresh then return end
-		local ok, err = pcall(function() fresh:run(pane, cmd .. "\r") end)
-		if not ok then fresh:toast("error", "Could not resume " .. label(moved), tostring(err)) end
-	end)
+	typeWhenReady(pane, cmd, moved, delay, 0)
 	return true
 end
 
@@ -276,8 +340,28 @@ local function resumeMany(cx, items)
 
 	local before = sessionName(cx)
 	local used, done, failed = {}, {}, {}
-	for _, item in ipairs(items) do
-		local ok, err = launch(cx, item, used)
+	local function finish(fx)
+		if before then
+			local sid = fx.session:find_session(before)
+			if sid then pcall(function() fx.sessions:switch(sid) end) end
+		end
+		refreshStatus()
+		if #done > 0 then
+			fx:toast("success", string.format("Resumed %d agent%s", #done, if #done == 1 then "" else "s"),
+				table.concat(done, ", "))
+		end
+		if #failed > 0 then
+			fx:toast("error", "Could not resume every agent", table.concat(failed, "; "))
+		end
+	end
+	-- One agent per timer, so a long list stays inside a hook's time budget.
+	local function step(i: number, fx)
+		if i > #items then
+			finish(fx)
+			return
+		end
+		local item = items[i]
+		local ok, err = launch(fx, item, used)
 		if ok then
 			table.insert(done, label(item.rec))
 		else
@@ -287,19 +371,11 @@ local function resumeMany(cx, items)
 				return r
 			end)
 		end
+		tern.timer(0, function(nx)
+			if nx then step(i + 1, nx) end
+		end)
 	end
-	if before then
-		local sid = cx.session:find_session(before)
-		if sid then pcall(function() cx.sessions:switch(sid) end) end
-	end
-	refreshStatus()
-	if #done > 0 then
-		cx:toast("success", string.format("Resumed %d agent%s", #done, if #done == 1 then "" else "s"),
-			table.concat(done, ", "))
-	end
-	if #failed > 0 then
-		cx:toast("error", "Could not resume every agent", table.concat(failed, "; "))
-	end
+	step(1, cx)
 end
 
 local function scan(cx)
@@ -414,12 +490,15 @@ tern.on("pane_closed", function(ev, _cx)
 end)
 
 tern.on("window_start", function(cx)
-	-- The first window looks first; others give it time to claim what it resumes.
-	local delay = CONFIG.restore_delay_ms + (if cx:window_key() == "" then 0 else 3000)
-	tern.timer(delay, function(fresh)
+	-- Every window opens again after a restart; only the first brings agents back,
+	-- so none comes back twice. The palette works in any window.
+	local first = cx:window_key() == ""
+	tern.timer(CONFIG.restore_delay_ms, function(fresh)
 		if not fresh then return end
-		local ok, err = pcall(scan, fresh)
-		if not ok then tern.log.warn("agent-resume: scan", err) end
+		if first then
+			local ok, err = pcall(scan, fresh)
+			if not ok then tern.log.warn("agent-resume: scan", err) end
+		end
 		pcall(adopt, fresh)
 		refreshStatus()
 	end)
