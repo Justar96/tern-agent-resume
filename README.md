@@ -32,10 +32,13 @@ tern plugin list        # should show: agent-resume … ready
    from the palette. It is never resumed by itself. Closing the pane drops the
    record 10 s later, not at once, so a Tern that is going down with the
    machine doesn't forget what was running.
-4. **Resume.** When a window starts, the plugin waits 4 s and looks for
-   records whose pane no longer exists on any host. For each one it reuses an
-   untouched shell Tern restored in the same folder, or opens a new tab
-   there in the same session. Then it types the resume command:
+4. **Resume.** When the first window starts, the plugin waits 4 s and looks
+   for records whose pane no longer exists on any host. Other windows leave
+   this to the first, so nothing comes back twice. A record whose
+   conversation already runs in a live pane is dropped. For each one left it
+   reuses an untouched shell Tern restored in the same folder, or opens a new
+   tab there in the same session, and the agent titles the tab as usual. Once
+   that pane's shell is at its prompt it types the resume command:
 
    | Agent    | With a known id                          | Without            |
    |----------|------------------------------------------|--------------------|
@@ -53,6 +56,36 @@ tern plugin list        # should show: agent-resume … ready
 
 A window crash on its own needs nothing, because Tern's daemon keeps the
 agents running. The records match live panes and the plugin leaves them alone.
+
+Tern restores a pane with its id and runs an agent CLI it was running again
+at its first prompt, with the same command line. The plugin leaves those panes
+to Tern and never types into a pane where an agent runs.
+
+That same command line starts a new conversation. Tern can't be told
+otherwise, but the restored pane starts with `AR_RESUME_AGENT` (claude, pi or
+opencode) and `AR_RESUME_ARGS` (the flags that open its session, one per
+line), and a shell function wrapping the agent can add them. In PowerShell:
+
+```powershell
+function Get-AgentResumeArgs([string]$Agent, [object[]]$CallArgs) {
+  if ($env:AR_RESUME_AGENT -ne $Agent -or -not $env:AR_RESUME_ARGS) { return }
+  $add = $env:AR_RESUME_ARGS -split "`n"
+  Remove-Item Env:AR_RESUME_AGENT, Env:AR_RESUME_ARGS -ErrorAction SilentlyContinue
+  if ($CallArgs.Count -gt 0 -and "$($CallArgs[0])" -notlike '-*') { return }
+  foreach ($x in $CallArgs) { if ("$x" -match '^(--resume|--continue|--session|--session-id|-r|-c|-s)(=|$)') { return } }
+  $add
+}
+
+function claude {
+  $real = (Get-Command claude -CommandType Application | Select-Object -First 1).Source
+  & $real @(@($args) + @(Get-AgentResumeArgs 'claude' $args))
+}
+```
+
+Claude and pi get the flags only once their session id is known; opencode
+always continues the folder's latest session. omp and Tern's ACP chats
+(copilot, with Settings › Agents › Open agent commands as ACP chats on) come
+back in their sessions through Tern itself.
 
 ## Palette
 
