@@ -32,10 +32,13 @@ tern plugin list        # should show: agent-resume … ready
    from the palette. It is never resumed by itself. Closing the pane drops the
    record 10 s later, not at once, so a Tern that is going down with the
    machine doesn't forget what was running.
-4. **Resume.** When a window starts, the plugin waits 4 s and looks for
-   records whose pane no longer exists on any host. For each one it reuses an
-   untouched shell Tern restored in the same folder, or opens a new tab
-   there in the same session. Then it types the resume command:
+4. **Resume.** When the first window starts, the plugin waits 4 s and looks
+   for records whose pane no longer exists on any host. Other windows leave
+   this to the first, so nothing comes back twice. A record whose
+   conversation already runs in a live pane is dropped. For each one left it
+   reuses an untouched shell Tern restored in the same folder, or opens a new
+   tab there in the same session, and the agent titles the tab as usual. Once
+   that pane's shell is at its prompt it types the resume command:
 
    | Agent    | With a known id                          | Without            |
    |----------|------------------------------------------|--------------------|
@@ -53,6 +56,10 @@ tern plugin list        # should show: agent-resume … ready
 
 A window crash on its own needs nothing, because Tern's daemon keeps the
 agents running. The records match live panes and the plugin leaves them alone.
+
+Tern restores a pane with its id and runs an agent CLI it was running again
+at its first prompt, with the same command line. The plugin leaves those panes
+to Tern and never types into a pane where an agent runs.
 
 ## Palette
 
